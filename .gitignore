@@ -1,0 +1,36 @@
+
+# Python environments and cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Datasets and training outputs
+models/
+runs/
+yolo_dataset/
+datasets/
+*.zip
+*.parquet
+
+# Model weights
+*.pt
+*.onnx
+*.engine
+
+# Temporary screenshots and debug images
+*.png
+*.jpg
+*.jpeg
+game/live_hand/
+game/debug_cards/
+
+# Generated files
+game/latest_battlefield.json
+project_inventory.txt
+audit_files.py
+audit_source.py
+onnxruntime_profile_*.json
+
+# Generated tooling
+.github/modernize/.runtime/
