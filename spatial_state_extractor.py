@@ -166,12 +166,14 @@ def main():
     )
     parser.add_argument("--confidence", type=float, default=0.25,
                         help="Minimum detection confidence (default: 0.25).")
+    parser.add_argument("--input", type=Path, default=DETECTIONS_PATH,
+                        help="Detection JSONL to replay (default: output/detections.jsonl).")
     parser.add_argument("--aspect-tolerance", type=float, default=0.04,
                         help="Maximum relative aspect-ratio difference (default: 0.04 = 4%%).")
     args = parser.parse_args()
 
-    if not DETECTIONS_PATH.exists():
-        raise SystemExit(f"Missing detection log: {DETECTIONS_PATH}")
+    if not args.input.exists():
+        raise SystemExit(f"Missing detection log: {args.input}")
 
     calibration, cal_w, cal_h, corners, bridges = load_calibration()
     transform = build_image_to_arena_transform(corners)
@@ -191,7 +193,7 @@ def main():
         point_in_polygon(bridges[1][0], bridges[1][1], polygon),
     ]
 
-    rows = DETECTIONS_PATH.read_text(encoding="utf-8").splitlines()
+    rows = args.input.read_text(encoding="utf-8").splitlines()
     if not rows:
         raise SystemExit("detections.jsonl is empty.")
 

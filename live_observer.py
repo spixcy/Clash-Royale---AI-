@@ -1,7 +1,7 @@
 """Continuously capture a BlueStacks window and run an existing Roboflow model.
 
 Requirements (install in the same venv used for inference-sdk):
-    python -m pip install mss pygetwindow pillow
+    python -m pip install mss pillow inference-sdk
 
 The local Roboflow Inference Server must already be running at 127.0.0.1:9001.
 Set ROBOFLOW_API_KEY in the terminal before starting this script.
@@ -18,40 +18,44 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from bluestacks_window import find_window as find_bluestacks_window
+from bluestacks_window import list_visible_windows
+
 try:
     import mss
-    import pygetwindow
     from PIL import Image, ImageDraw, ImageFont
     from inference_sdk import InferenceHTTPClient, InferenceConfiguration
 except ImportError as exc:
     print(f"Missing package: {exc.name}")
-    print("Install with: python -m pip install mss pygetwindow pillow inference-sdk")
+    print("Install with: python -m pip install mss pillow inference-sdk")
     raise SystemExit(1)
 
 
 DEFAULT_MODEL_ID = "clash-royale-bhjq1/2"
 DEFAULT_API_URL = "http://127.0.0.1:9001"
+DEFAULT_WINDOW_TITLE = "BlueStacks App Player"
 ROOT = Path(__file__).resolve().parent
 OUTPUT_DIR = ROOT / "output"
 FRAME_DIR = OUTPUT_DIR / "frames"
-LOG_FILE = OUTPUT_DIR / "detections.jsonl"
+LOG_FILE = OUTPUT_DIR / "detections_bluestacks.jsonl"
 LATEST_IMAGE = OUTPUT_DIR / "live_latest.jpg"
 
 
-def find_window(title_fragment: str):
-    matches = [
-        w for w in pygetwindow.getAllWindows()
-        if (w.title or "").strip().casefold() == title_fragment.strip().casefold()
-        and w.width > 100 and w.height > 100
-    ]
-    if not matches:
-        raise RuntimeError(
-            f"Could not find a visible window containing '{title_fragment}'. "
-            "Open BlueStacks and try again. If BlueStacks is in exclusive full-screen, "
-            "run with --full-screen."
-        )
-    # Prefer the largest matching BlueStacks window (avoids tiny helper windows).
-    return max(matches, key=lambda w: w.width * w.height)
+def list_windows() -> None:
+    windows = [window for window in list_visible_windows() if window["client_area"] > 10_000]
+    if not windows:
+        print("No visible sizeable titled windows found.")
+        return
+    print("Visible windows (copy the BlueStacks game-window title exactly):")
+    for window in sorted(windows, key=lambda item: item["client_area"], reverse=True):
+        left, top, right, bottom = window["client"]
+        width, height = right - left, bottom - top
+        state = "minimized" if window["minimized"] else "visible"
+        print(f"- {window['title']!r} | client {width}x{height} | x={left}, y={top} | {state}")
+
+
+def find_window(exact_title: str) -> dict:
+    return find_bluestacks_window(exact_title)
 
 
 def capture_region(sct: mss.mss, window_title: str | None, full_screen: bool) -> Image.Image:
@@ -62,12 +66,11 @@ def capture_region(sct: mss.mss, window_title: str | None, full_screen: bool) ->
             "width": monitor["width"], "height": monitor["height"],
         }
     else:
-        win = find_window(window_title or "BlueStacks")
-        if getattr(win, "isMinimized", False):
-            raise RuntimeError("BlueStacks is minimized. Restore its window and run again.")
+        win = find_window(window_title or DEFAULT_WINDOW_TITLE)
+        win_left, win_top, win_right, win_bottom = win["client"]
         region = {
-            "left": int(win.left), "top": int(win.top),
-            "width": int(win.width), "height": int(win.height),
+            "left": int(win_left), "top": int(win_top),
+            "width": int(win_right - win_left), "height": int(win_bottom - win_top),
         }
 
         # Clip the window rectangle to the virtual desktop to avoid invalid captures.
@@ -121,7 +124,8 @@ def append_jsonl(record: dict[str, Any]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Live BlueStacks YOLO observer")
-    parser.add_argument("--window-title", default="BlueStacks", help="Text in the BlueStacks window title")
+    parser.add_argument("--window-title", default=DEFAULT_WINDOW_TITLE, help="Exact BlueStacks window title")
+    parser.add_argument("--list-windows", action="store_true", help="List visible window titles and exit")
     parser.add_argument("--full-screen", action="store_true", help="Capture the primary monitor instead of finding the BlueStacks window")
     parser.add_argument("--interval", type=float, default=0.5, help="Seconds between captures; default: 0.5")
     parser.add_argument("--save-frame-every", type=float, default=5.0, help="Save a timestamped annotated frame every N seconds; 0 disables")
@@ -134,6 +138,22 @@ def main() -> int:
         parser.error("--interval must be greater than 0")
     if not 0 <= args.confidence <= 1:
         parser.error("--confidence must be between 0 and 1")
+
+    if args.list_windows:
+        list_windows()
+        return 0
+
+    if not args.full_screen:
+        try:
+            selected = find_window(args.window_title)
+        except RuntimeError as exc:
+            print(f"Cannot start observer: {exc}", file=sys.stderr)
+            return 1
+        left, top, right, bottom = selected["client"]
+        print(
+            f"Selected exact-title window: {selected['title']!r} "
+            f"(client {right - left}x{bottom - top} at x={left}, y={top})"
+        )
 
     api_key = os.getenv("ROBOFLOW_API_KEY")
     if not api_key:

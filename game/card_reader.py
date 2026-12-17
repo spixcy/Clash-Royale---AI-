@@ -3,9 +3,11 @@ import subprocess
 import cv2
 import numpy as np
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 ADB = r"C:\Program Files\BlueStacks_nxt\HD-Adb.exe"
-DEVICE = "127.0.0.1:5555"
+DEVICE ="emulator-5554"
 
 BASE_DIR = Path(__file__).resolve().parent
 REF_DIR = BASE_DIR / "card_refs"
@@ -34,21 +36,53 @@ matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
 
 
 def capture_screen():
-    result = subprocess.run(
-        [ADB, "-s", DEVICE, "exec-out", "screencap", "-p"],
-        capture_output=True,
-        check=True
-    )
+    """Capture a BlueStacks screenshot via a remote PNG and ADB pull.
 
-    image = cv2.imdecode(
-        np.frombuffer(result.stdout, dtype=np.uint8),
-        cv2.IMREAD_COLOR
-    )
+    Returns an OpenCV BGR image, preserving the interface used by the card
+    reader and unified observation builder.
+    """
+    remote_path = f"/sdcard/cr_ai_capture_{uuid4().hex}.png"
+    local_path = None
+    try:
+        with NamedTemporaryFile(prefix="cr_ai_capture_", suffix=".png", delete=False) as temp:
+            local_path = Path(temp.name)
 
-    if image is None:
-        raise RuntimeError("Screenshot could not be decoded.")
+        capture = subprocess.run(
+            [ADB, "-s", DEVICE, "shell", "screencap", "-p", remote_path],
+            capture_output=True, text=True, timeout=30,
+        )
+        if capture.returncode != 0:
+            detail = capture.stderr.strip() or capture.stdout.strip() or f"exit code {capture.returncode}"
+            raise RuntimeError(f"ADB shell screencap failed: {detail}")
 
-    return image
+        pull = subprocess.run(
+            [ADB, "-s", DEVICE, "pull", remote_path, str(local_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if pull.returncode != 0:
+            detail = pull.stderr.strip() or pull.stdout.strip() or f"exit code {pull.returncode}"
+            raise RuntimeError(f"ADB pull failed: {detail}")
+
+        image = cv2.imread(str(local_path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise RuntimeError(f"ADB screenshot was pulled but OpenCV could not decode it: {local_path}")
+        return image
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"ADB executable was not found: {ADB}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"ADB screenshot capture timed out during {exc.cmd!r}") from exc
+    finally:
+        if local_path is not None:
+            local_path.unlink(missing_ok=True)
+        # The emulator-side file is temporary too. Cleanup is best-effort and
+        # must not hide the original capture error.
+        try:
+            subprocess.run(
+                [ADB, "-s", DEVICE, "shell", "rm", "-f", remote_path],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def get_features(image):
