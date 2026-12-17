@@ -1,0 +1,221 @@
+"""Continuously capture a BlueStacks window and run an existing Roboflow model.
+
+Requirements (install in the same venv used for inference-sdk):
+    python -m pip install mss pygetwindow pillow
+
+The local Roboflow Inference Server must already be running at 127.0.0.1:9001.
+Set ROBOFLOW_API_KEY in the terminal before starting this script.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+try:
+    import mss
+    import pygetwindow
+    from PIL import Image, ImageDraw, ImageFont
+    from inference_sdk import InferenceHTTPClient, InferenceConfiguration
+except ImportError as exc:
+    print(f"Missing package: {exc.name}")
+    print("Install with: python -m pip install mss pygetwindow pillow inference-sdk")
+    raise SystemExit(1)
+
+
+DEFAULT_MODEL_ID = "clash-royale-bhjq1/2"
+DEFAULT_API_URL = "http://127.0.0.1:9001"
+ROOT = Path(__file__).resolve().parent
+OUTPUT_DIR = ROOT / "output"
+FRAME_DIR = OUTPUT_DIR / "frames"
+LOG_FILE = OUTPUT_DIR / "detections.jsonl"
+LATEST_IMAGE = OUTPUT_DIR / "live_latest.jpg"
+
+
+def find_window(title_fragment: str):
+    matches = [
+        w for w in pygetwindow.getAllWindows()
+        if (w.title or "").strip().casefold() == title_fragment.strip().casefold()
+        and w.width > 100 and w.height > 100
+    ]
+    if not matches:
+        raise RuntimeError(
+            f"Could not find a visible window containing '{title_fragment}'. "
+            "Open BlueStacks and try again. If BlueStacks is in exclusive full-screen, "
+            "run with --full-screen."
+        )
+    # Prefer the largest matching BlueStacks window (avoids tiny helper windows).
+    return max(matches, key=lambda w: w.width * w.height)
+
+
+def capture_region(sct: mss.mss, window_title: str | None, full_screen: bool) -> Image.Image:
+    if full_screen:
+        monitor = sct.monitors[1]  # primary monitor
+        region = {
+            "left": monitor["left"], "top": monitor["top"],
+            "width": monitor["width"], "height": monitor["height"],
+        }
+    else:
+        win = find_window(window_title or "BlueStacks")
+        if getattr(win, "isMinimized", False):
+            raise RuntimeError("BlueStacks is minimized. Restore its window and run again.")
+        region = {
+            "left": int(win.left), "top": int(win.top),
+            "width": int(win.width), "height": int(win.height),
+        }
+
+        # Clip the window rectangle to the virtual desktop to avoid invalid captures.
+        bounds = sct.monitors[0]
+        left = max(region["left"], bounds["left"])
+        top = max(region["top"], bounds["top"])
+        right = min(region["left"] + region["width"], bounds["left"] + bounds["width"])
+        bottom = min(region["top"] + region["height"], bounds["top"] + bounds["height"])
+        if right <= left or bottom <= top:
+            raise RuntimeError("The BlueStacks window is outside the captured desktop area.")
+        region = {"left": left, "top": top, "width": right - left, "height": bottom - top}
+
+    shot = sct.grab(region)
+    return Image.frombytes("RGB", shot.size, shot.rgb)
+
+
+def annotate(image: Image.Image, predictions: list[dict[str, Any]]) -> Image.Image:
+    result = image.copy()
+    draw = ImageDraw.Draw(result)
+    try:
+        font = ImageFont.truetype("arial.ttf", 16)
+    except OSError:
+        font = ImageFont.load_default()
+
+    for pred in predictions:
+        try:
+            x = float(pred["x"])
+            y = float(pred["y"])
+            w = float(pred["width"])
+            h = float(pred["height"])
+            confidence = float(pred.get("confidence", 0.0))
+            label = str(pred.get("class", pred.get("class_name", "object")))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        x1, y1 = x - w / 2, y - h / 2
+        x2, y2 = x + w / 2, y + h / 2
+        draw.rectangle((x1, y1, x2, y2), outline="#00E676", width=3)
+        text = f"{label} {confidence:.2f}"
+        text_box = draw.textbbox((x1, max(0, y1 - 20)), text, font=font)
+        draw.rectangle(text_box, fill="#101820")
+        draw.text((x1, max(0, y1 - 20)), text, fill="white", font=font)
+    return result
+
+
+def append_jsonl(record: dict[str, Any]) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Live BlueStacks YOLO observer")
+    parser.add_argument("--window-title", default="BlueStacks", help="Text in the BlueStacks window title")
+    parser.add_argument("--full-screen", action="store_true", help="Capture the primary monitor instead of finding the BlueStacks window")
+    parser.add_argument("--interval", type=float, default=0.5, help="Seconds between captures; default: 0.5")
+    parser.add_argument("--save-frame-every", type=float, default=5.0, help="Save a timestamped annotated frame every N seconds; 0 disables")
+    parser.add_argument("--confidence", type=float, default=0.10, help="Detection confidence threshold")
+    parser.add_argument("--model-id", default=os.getenv("CR_MODEL_ID", DEFAULT_MODEL_ID))
+    parser.add_argument("--api-url", default=os.getenv("ROBOFLOW_API_URL", DEFAULT_API_URL))
+    args = parser.parse_args()
+
+    if args.interval <= 0:
+        parser.error("--interval must be greater than 0")
+    if not 0 <= args.confidence <= 1:
+        parser.error("--confidence must be between 0 and 1")
+
+    api_key = os.getenv("ROBOFLOW_API_KEY")
+    if not api_key:
+        print("ROBOFLOW_API_KEY is not set in this terminal.")
+        print("Set it with: set ROBOFLOW_API_KEY=YOUR_PRIVATE_KEY")
+        return 2
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    if args.save_frame_every > 0:
+        FRAME_DIR.mkdir(parents=True, exist_ok=True)
+
+    client = InferenceHTTPClient(api_url=args.api_url, api_key=api_key).configure(
+        InferenceConfiguration(
+            confidence_threshold=args.confidence,
+            api_key_transport="header",
+        )
+    )
+
+    print("Live observer starting")
+    print(f"Model: {args.model_id}")
+    print(f"Inference server: {args.api_url}")
+    print(f"Saving detection log: {LOG_FILE}")
+    print("Press Ctrl+C to stop. Keep the BlueStacks window visible and unminimized.")
+
+    count = 0
+    last_frame_save = 0.0
+    started = time.monotonic()
+
+    try:
+        with mss.mss() as sct:
+            while True:
+                loop_start = time.monotonic()
+                timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+                frame = capture_region(sct, args.window_title, args.full_screen)
+
+                # The PIL image is passed directly to the same local inference SDK
+                # used by the existing one-image test script.
+                response = client.infer(frame, model_id=args.model_id)
+                predictions = response.get("predictions", []) or []
+                annotated = annotate(frame, predictions)
+                annotated.save(LATEST_IMAGE, quality=88)
+
+                count += 1
+                elapsed = time.monotonic() - started
+                record = {
+                    "timestamp": timestamp,
+                    "frame_number": count,
+                    "image_width": frame.width,
+                    "image_height": frame.height,
+                    "detection_count": len(predictions),
+                    "predictions": predictions,
+                    "elapsed_seconds": round(elapsed, 3),
+                }
+                append_jsonl(record)
+
+                now = time.monotonic()
+                if args.save_frame_every > 0 and now - last_frame_save >= args.save_frame_every:
+                    frame_path = FRAME_DIR / f"frame_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.jpg"
+                    annotated.save(frame_path, quality=88)
+                    last_frame_save = now
+
+                names: dict[str, int] = {}
+                for pred in predictions:
+                    name = str(pred.get("class", pred.get("class_name", "unknown")))
+                    names[name] = names.get(name, 0) + 1
+                summary = ", ".join(f"{name}: {n}" for name, n in sorted(names.items())) or "no detections"
+                print(f"[{count:06d}] {len(predictions)} detections | {summary}")
+
+                wait = args.interval - (time.monotonic() - loop_start)
+                if wait > 0:
+                    time.sleep(wait)
+
+    except KeyboardInterrupt:
+        print("\nObserver stopped by user.")
+    except Exception as exc:
+        print(f"\nObserver stopped: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Processed {count} frames. Latest annotated image: {LATEST_IMAGE}")
+    print(f"Detection history: {LOG_FILE}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

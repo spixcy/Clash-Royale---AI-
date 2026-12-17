@@ -1,0 +1,43 @@
+{
+  "image": "output/live_latest.jpg",
+  "image_width": 542,
+  "image_height": 923,
+  "coordinates": {
+    "arena_top_left": {
+      "x": 107,
+      "y": 176,
+      "x_normalized": 0.197417,
+      "y_normalized": 0.190683
+    },
+    "arena_top_right": {
+      "x": 405,
+      "y": 177,
+      "x_normalized": 0.747232,
+      "y_normalized": 0.191766
+    },
+    "arena_bottom_right": {
+      "x": 421,
+      "y": 657,
+      "x_normalized": 0.776753,
+      "y_normalized": 0.711809
+    },
+    "arena_bottom_left": {
+      "x": 98,
+      "y": 643,
+      "x_normalized": 0.180812,
+      "y_normalized": 0.696641
+    },
+    "left_bridge_center": {
+      "x": 89,
+      "y": 444,
+      "x_normalized": 0.164207,
+      "y_normalized": 0.48104
+    },
+    "right_bridge_center": {
+      "x": 411,
+      "y": 441,
+      "x_normalized": 0.758303,
+      "y_normalized": 0.47779
+    }
+  }
+}
