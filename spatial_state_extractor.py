@@ -122,6 +122,36 @@ def load_calibration():
     return data, width, height, corners, bridges
 
 
+def build_arena_to_image_transform(corners):
+    """Build the inverse homography from normalized arena coordinates to pixels."""
+    sources = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    matrix, values = [], []
+    for (u, v), (x, y) in zip(sources, corners):
+        matrix.append([u, v, 1, 0, 0, 0, -x * u, -x * v])
+        values.append(x)
+        matrix.append([0, 0, 0, u, v, 1, -y * u, -y * v])
+        values.append(y)
+    return solve_linear_system(matrix, values)
+
+
+def line_points(draw, points, color, width, dashed=False):
+    """Draw a polyline, optionally with short gaps for readable guides."""
+    for start, end in zip(points, points[1:]):
+        if not dashed:
+            draw.line((start, end), fill=color, width=width)
+            continue
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length = math.hypot(dx, dy)
+        if length <= 0:
+            continue
+        step = 18
+        for offset in range(0, int(length), step):
+            finish = min(offset + 10, length)
+            p1 = (start[0] + dx * offset / length, start[1] + dy * offset / length)
+            p2 = (start[0] + dx * finish / length, start[1] + dy * finish / length)
+            draw.line((p1, p2), fill=color, width=width)
+
+
 def create_overlay(width, height, corners, bridges, river_y):
     if not OVERLAY_IMAGE_COMPATIBLE:
         return False
@@ -149,13 +179,30 @@ def create_overlay(width, height, corners, bridges, river_y):
         draw.text((px + 8, py - 18), label, fill="white", stroke_width=2, stroke_fill="black")
 
     for (x, y), label in zip(bridges, ["LEFT BRIDGE", "RIGHT BRIDGE"]):
+        is_inside = point_in_polygon(x, y, corners)
         px, py = round(x * sx), round(y * sy)
-        draw.ellipse((px - 8, py - 8, px + 8, py + 8), fill=(255, 210, 40), outline="black", width=2)
-        draw.text((px + 9, py + 5), label, fill="yellow", stroke_width=2, stroke_fill="black")
+        color = (255, 210, 40) if is_inside else (255, 45, 45)
+        draw.ellipse((px - 9, py - 9, px + 9, py + 9), fill=color, outline="white", width=2)
+        text = label if is_inside else f"{label} OUTSIDE"
+        draw.text((px + 10, py + 5), text, fill=color, stroke_width=2, stroke_fill="black")
 
-    ry = round(river_y * sy)
-    draw.line((round(corners[0][0] * sx), ry, round(corners[1][0] * sx), ry),
-              fill=(60, 190, 255), width=2)
+    # Derive lane guides from the same projective arena coordinates used by extraction.
+    arena_to_image = build_arena_to_image_transform(corners)
+    for u, color, dashed in ((1 / 3, (255, 190, 40), True),
+                             (0.5, (255, 255, 255), True),
+                             (2 / 3, (255, 190, 40), True)):
+        samples = []
+        for index in range(41):
+            point = transform_point(arena_to_image, u, index / 40)
+            if point is not None:
+                samples.append((round(point[0] * sx), round(point[1] * sy)))
+        line_points(draw, samples, color, 2 if u != 0.5 else 3, dashed=dashed)
+
+    # River line follows the actual two selected bridge centres, not a guessed screen row.
+    bridge_pixels = [(round(x * sx), round(y * sy)) for x, y in bridges]
+    line_points(draw, bridge_pixels, (60, 190, 255), 4)
+    for x, y in bridge_pixels:
+        draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=(60, 190, 255), outline="white", width=1)
     image.save(OVERLAY_PATH, quality=92)
     return True
 
@@ -170,14 +217,40 @@ def main():
                         help="Detection JSONL to replay (default: output/detections.jsonl).")
     parser.add_argument("--aspect-tolerance", type=float, default=0.04,
                         help="Maximum relative aspect-ratio difference (default: 0.04 = 4%%).")
+    parser.add_argument("--overlay-only", action="store_true",
+                        help="Validate calibration and refresh arena_debug_overlay.jpg without reading or changing spatial state/logs.")
     args = parser.parse_args()
 
-    if not args.input.exists():
+    if not args.overlay_only and not args.input.exists():
         raise SystemExit(f"Missing detection log: {args.input}")
 
     calibration, cal_w, cal_h, corners, bridges = load_calibration()
     transform = build_image_to_arena_transform(corners)
     polygon = corners
+
+    if args.overlay_only:
+        bridge_checks = [point_in_polygon(x, y, polygon) for x, y in bridges]
+        mapped_corners = [transform_point(transform, x, y) for x, y in corners]
+        mapped_bridges = [transform_point(transform, x, y) for x, y in bridges]
+        if not all(bridge_checks):
+            raise SystemExit("Calibration invalid: bridge points outside arena: " +
+                             ", ".join(name for name, ok in zip(("left_bridge_center", "right_bridge_center"), bridge_checks) if not ok))
+        river_v = sum(point[1] for point in mapped_bridges if point is not None) / len(mapped_bridges)
+        if not create_overlay(cal_w, cal_h, corners, bridges, river_v):
+            raise SystemExit("Could not create calibration overlay from live_latest.jpg.")
+        max_corner_error = max(
+            math.hypot(mapped[0] - target[0], mapped[1] - target[1])
+            for mapped, target in zip(mapped_corners, ((0, 0), (1, 0), (1, 1), (0, 1)))
+            if mapped is not None
+        )
+        bridge_delta = abs(mapped_bridges[0][1] - mapped_bridges[1][1])
+        print(f"Calibration validated: {cal_w} x {cal_h}")
+        print("Bridge centers inside arena: left=True, right=True")
+        print(f"River normalized Y at bridges: {mapped_bridges[0][1]:.4f}, {mapped_bridges[1][1]:.4f} (delta={bridge_delta:.4f})")
+        print(f"Homography corner max error: {max_corner_error:.6f}")
+        print(f"Overlay refreshed: {OVERLAY_PATH}")
+        print("Spatial state and detection logs were not modified.")
+        return
 
     # The bridge y-coordinates estimate the river line. Their x-coordinates
     # are only used for the diagnostic overlay; lanes come from arena u.
@@ -196,6 +269,23 @@ def main():
     rows = args.input.read_text(encoding="utf-8").splitlines()
     if not rows:
         raise SystemExit("detections.jsonl is empty.")
+
+    compatible_records = 0
+    for raw in rows:
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+            width, height = int(record.get("image_width", 0)), int(record.get("image_height", 0))
+            if width > 0 and height > 0 and abs((width / height) / (cal_w / cal_h) - 1.0) <= args.aspect_tolerance:
+                compatible_records += 1
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+    if compatible_records == 0:
+        raise SystemExit(
+            f"No detection records match calibration aspect ratio within {args.aspect_tolerance:.1%}; "
+            "spatial outputs were left unchanged. Check for an expanded BlueStacks toolbar or recapture."
+        )
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     stats = Counter()
