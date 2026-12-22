@@ -18,21 +18,44 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "game"))
 from dqn_agent import ACTION_DIM, DQNAgent, encode_observation  # noqa: E402
 from live_reward import calculate_reward  # noqa: E402
+from unified_observation import (  # noqa: E402
+    DEFAULT_OUTPUT_PATH as OBSERVATION_OUTPUT,
+    DEFAULT_SPATIAL_PATH,
+    build_observation,
+)
+from action_space import (  # noqa: E402
+    DEFAULT_OUTPUT as ACTION_SPACE_OUTPUT,
+    build_action_space,
+)
 
 
 def run(*args: str) -> None:
-    subprocess.run([sys.executable, *args], cwd=ROOT, check=True)
+    result = subprocess.run([sys.executable, *args], cwd=ROOT, text=True,
+                            capture_output=True, check=False)
+    if result.returncode:
+        detail = (result.stdout + "\n" + result.stderr).strip()
+        tail = "\n".join(detail.splitlines()[-18:])
+        raise RuntimeError(f"Step failed ({result.returncode}): {args[0]}\n{tail}")
 
 
 def refresh(stamp: str) -> tuple[dict, dict]:
     log = Path("output") / f"dqn_match_{stamp}.jsonl"
+    print("  reading game...", flush=True)
     run("live_observer.py", "--interval", "0.1", "--save-frame-every", "0", "--max-frames", "1",
         "--crop-right-to-calibration", "--log-output", str(log))
     run("spatial_state_extractor.py", "--input", str(log))
-    run("game/unified_observation.py")
-    run("game/action_space.py")
-    obs = json.loads((ROOT / "output/unified_observation.json").read_text(encoding="utf-8"))
-    space = json.loads((ROOT / "output/action_space.json").read_text(encoding="utf-8"))
+    # Keep observation construction in this process so RapidOCR models are
+    # initialized once and shared between tower/result readers across cycles.
+    obs = build_observation(DEFAULT_SPATIAL_PATH, OBSERVATION_OUTPUT, 15.0)
+    space = build_action_space(obs, 15.0)
+    ACTION_SPACE_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    temporary = ACTION_SPACE_OUTPUT.with_suffix(ACTION_SPACE_OUTPUT.suffix + ".tmp")
+    temporary.write_text(json.dumps(space, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(ACTION_SPACE_OUTPUT)
+    recognized = sum(c.get("status") == "recognized" for c in obs["hand"]["cards"])
+    print(f"  elixir {obs['elixir']['value']:.1f}/10 | cards {recognized}/4 | "
+          f"troops {space['observation_status']['troop_count']} | "
+          f"legal actions {space['action_space']['valid_candidate_count_including_no_op']}", flush=True)
     return obs, space
 
 
@@ -97,7 +120,7 @@ def main() -> int:
             state = encode_observation(before)
             action = agent.select_action(state, mask, explore=True)
             if action == ACTION_DIM - 1:
-                print("No-op selected; waiting for a new legal opportunity.", flush=True)
+                print("  waiting: no legal placement right now", flush=True)
                 time.sleep(1)
                 continue
             run("controller/run_one_action.py", "--action-index", str(action), "--execute", "--reuse-current", "--no-transition-log")
@@ -118,7 +141,8 @@ def main() -> int:
             agent.save(args.checkpoint, training_source="real_game")
             last_action_context = {"action_index": action, "observation_after": after, "action_space": data}
             steps += 1
-            print(f"step={steps} action={action} reward={result['reward']} ({result['reward_status']}) loss={loss}", flush=True)
+            print(f"  action {action:02d} | reward {result['reward']:+.3f} | "
+                  f"{result['reward_status']} | loss {loss if loss is not None else 'warming up'}", flush=True)
             if result["done"]:
                 print(f"Match ended: {result['outcome']}; stopping safely.")
                 break
