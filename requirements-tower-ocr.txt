@@ -1,0 +1,7 @@
+# Keep RapidOCR on the opencv-python GUI-compatible release line. RapidOCR
+# 3.10+ depends on opencv-python-headless, which can conflict with the existing
+# arena calibration GUI. ONNX Runtime is already used by the perception stack.
+rapidocr==3.9.0
+numpy>=2.0,<2.4
+# The existing BlueStacks/YOLO environment already supplies ONNX Runtime.
+# Keeping it out of this add-on avoids upgrading the perception dependency.

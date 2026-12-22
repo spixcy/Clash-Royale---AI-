@@ -87,6 +87,27 @@ def capture_region(sct: mss.mss, window_title: str | None, full_screen: bool) ->
     return Image.frombytes("RGB", shot.size, shot.rgb)
 
 
+def crop_right_to_calibration(image: Image.Image) -> Image.Image:
+    """Remove an expanded BlueStacks right toolbar that changes capture aspect."""
+    calibration_path = ROOT / "output" / "arena_calibration.json"
+    if not calibration_path.exists():
+        return image
+    try:
+        calibration = json.loads(calibration_path.read_text(encoding="utf-8"))
+        target_ratio = float(calibration["image_width"]) / float(calibration["image_height"])
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return image
+    current_ratio = image.width / image.height
+    if current_ratio <= target_ratio * 1.04:
+        return image
+    target_width = round(image.height * target_ratio)
+    if target_width <= 0 or target_width >= image.width:
+        return image
+    print(f"Cropping {image.width - target_width}px from right BlueStacks toolbar: "
+          f"{image.width}x{image.height} -> {target_width}x{image.height}")
+    return image.crop((0, 0, target_width, image.height))
+
+
 def annotate(image: Image.Image, predictions: list[dict[str, Any]]) -> Image.Image:
     result = image.copy()
     draw = ImageDraw.Draw(result)
@@ -116,9 +137,9 @@ def annotate(image: Image.Image, predictions: list[dict[str, Any]]) -> Image.Ima
     return result
 
 
-def append_jsonl(record: dict[str, Any]) -> None:
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    with LOG_FILE.open("a", encoding="utf-8") as f:
+def append_jsonl(record: dict[str, Any], log_path: Path = LOG_FILE) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
@@ -129,6 +150,12 @@ def main() -> int:
     parser.add_argument("--full-screen", action="store_true", help="Capture the primary monitor instead of finding the BlueStacks window")
     parser.add_argument("--interval", type=float, default=0.5, help="Seconds between captures; default: 0.5")
     parser.add_argument("--save-frame-every", type=float, default=5.0, help="Save a timestamped annotated frame every N seconds; 0 disables")
+    parser.add_argument("--log-output", type=Path, default=LOG_FILE,
+                        help="Detection JSONL output path (default: output/detections_bluestacks.jsonl)")
+    parser.add_argument("--max-frames", type=int, default=0,
+                        help="Stop after this many frames; 0 runs until Ctrl+C (default).")
+    parser.add_argument("--crop-right-to-calibration", action="store_true",
+                        help="Crop an expanded right toolbar so the capture matches the saved arena aspect ratio.")
     parser.add_argument("--confidence", type=float, default=0.10, help="Detection confidence threshold")
     parser.add_argument("--model-id", default=os.getenv("CR_MODEL_ID", DEFAULT_MODEL_ID))
     parser.add_argument("--api-url", default=os.getenv("ROBOFLOW_API_URL", DEFAULT_API_URL))
@@ -136,6 +163,8 @@ def main() -> int:
 
     if args.interval <= 0:
         parser.error("--interval must be greater than 0")
+    if args.max_frames < 0:
+        parser.error("--max-frames cannot be negative")
     if not 0 <= args.confidence <= 1:
         parser.error("--confidence must be between 0 and 1")
 
@@ -175,7 +204,7 @@ def main() -> int:
     print("Live observer starting")
     print(f"Model: {args.model_id}")
     print(f"Inference server: {args.api_url}")
-    print(f"Saving detection log: {LOG_FILE}")
+    print(f"Saving detection log: {args.log_output}")
     print("Press Ctrl+C to stop. Keep the BlueStacks window visible and unminimized.")
 
     count = 0
@@ -188,6 +217,8 @@ def main() -> int:
                 loop_start = time.monotonic()
                 timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
                 frame = capture_region(sct, args.window_title, args.full_screen)
+                if args.crop_right_to_calibration:
+                    frame = crop_right_to_calibration(frame)
 
                 # The PIL image is passed directly to the same local inference SDK
                 # used by the existing one-image test script.
@@ -207,7 +238,7 @@ def main() -> int:
                     "predictions": predictions,
                     "elapsed_seconds": round(elapsed, 3),
                 }
-                append_jsonl(record)
+                append_jsonl(record, args.log_output)
 
                 now = time.monotonic()
                 if args.save_frame_every > 0 and now - last_frame_save >= args.save_frame_every:
@@ -222,6 +253,9 @@ def main() -> int:
                 summary = ", ".join(f"{name}: {n}" for name, n in sorted(names.items())) or "no detections"
                 print(f"[{count:06d}] {len(predictions)} detections | {summary}")
 
+                if args.max_frames and count >= args.max_frames:
+                    break
+
                 wait = args.interval - (time.monotonic() - loop_start)
                 if wait > 0:
                     time.sleep(wait)
@@ -233,7 +267,7 @@ def main() -> int:
         return 1
 
     print(f"Processed {count} frames. Latest annotated image: {LATEST_IMAGE}")
-    print(f"Detection history: {LOG_FILE}")
+    print(f"Detection history: {args.log_output}")
     return 0
 
 
