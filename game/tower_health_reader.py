@@ -151,14 +151,21 @@ def read_tower_health(
         )
         best = max(candidates, key=lambda item: item["confidence"], default=None)
         if best is None:
+            hidden_king_hp = tower_type == "king"
             reading = {
                 "side": side,
                 "tower": tower_type,
                 "hp": None,
-                "status": "not_visible",
+                "status": "hidden_until_damaged" if hidden_king_hp else "not_visible",
                 "confidence": None,
                 "raw_text": None,
-                "note": "No readable 3–4 digit HP text was present in this tower ROI.",
+                "note": (
+                    "King Tower HP is hidden by the game until that tower is hit. "
+                    "Keep this as an unknown numeric value; use the hidden state "
+                    "only while the tower is intact and has no prior damage record."
+                    if hidden_king_hp
+                    else "No readable 3–4 digit HP text was present in this tower ROI."
+                ),
             }
         else:
             reading = {
@@ -188,7 +195,7 @@ def read_tower_health(
         "complete": readable_count == 6,
         "towers": towers,
         "notes": [
-            "Only visible HP text is reported; hidden King Tower values remain null.",
+            "King Tower HP text is hidden until that tower is hit; its numeric HP remains null until then.",
             "No full-health values are inferred from tower level badges.",
             "OCR confidence is the recognizer score, not a calibrated probability.",
         ],
@@ -293,7 +300,7 @@ def main() -> int:
 
     print("\n===== TOWER HEALTH (R1) =====")
     for key, reading in payload["towers"].items():
-        value = str(reading["hp"]) if reading["hp"] is not None else "not visible"
+        value = str(reading["hp"]) if reading["hp"] is not None else reading["status"]
         confidence = (
             f" ({reading['confidence']:.3f})"
             if reading["confidence"] is not None

@@ -203,6 +203,18 @@ def build_observation(
     elixir = read_elixir(screen)
     spatial = read_spatial_state(spatial_path, max_spatial_age)
 
+    # Reward and terminal signals are read from this same fresh UI frame.
+    try:
+        from tower_health_reader import read_tower_health
+        tower_health, _ = read_tower_health(screen)
+    except (ImportError, RuntimeError, ValueError, SystemExit) as exc:
+        tower_health = {"status": "unavailable", "error": str(exc), "towers": {}}
+    try:
+        from match_outcome_reader import read_match_signals
+        match_signals, _ = read_match_signals(screen)
+    except (ImportError, RuntimeError, ValueError, SystemExit) as exc:
+        match_signals = {"screen_status": "unconfirmed", "outcome": None, "error": str(exc)}
+
     recognized_cards = sum(item["status"] == "recognized" for item in hand)
     captured_at = datetime.now().astimezone().isoformat(timespec="milliseconds")
 
@@ -228,6 +240,8 @@ def build_observation(
             "method": "ORB reference-image matching",
         },
         "battlefield": spatial,
+        "tower_health": tower_health,
+        "match": match_signals,
         "notes": [
             "Card and elixir values come from one ADB screenshot.",
             "Battlefield coordinates come from the separate BlueStacks client capture and arena calibration.",

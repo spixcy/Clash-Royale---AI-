@@ -64,6 +64,8 @@ def main() -> int:
                         help="Seconds between inference frames (default: 0.1).")
     parser.add_argument("--reuse-current", action="store_true",
                         help="Reuse a fresh observation produced by the previous post-action refresh.")
+    parser.add_argument("--no-transition-log", action="store_true",
+                        help="Do not append the legacy pending-reward row (for callers that record a complete transition).")
     args = parser.parse_args()
     if args.frames <= 0 or args.interval <= 0:
         parser.error("--frames and --interval must be positive")
@@ -126,11 +128,12 @@ def main() -> int:
             "done": None,
             "note": "Tower damage and match result are not yet read reliably; reward is intentionally unassigned.",
         }
-        transition_path = ROOT / "output" / "live_action_transitions.jsonl"
-        with transition_path.open("a", encoding="utf-8") as file:
-            file.write(json.dumps(transition, ensure_ascii=False, separators=(",", ":")) + "\n")
-        print(f"Live transition recorded: {transition['transition_id']}")
-        print(f"Reward pending; log: {transition_path}")
+        if not args.no_transition_log:
+            transition_path = ROOT / "output" / "live_action_transitions.jsonl"
+            with transition_path.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(transition, ensure_ascii=False, separators=(",", ":")) + "\n")
+            print(f"Live transition recorded: {transition['transition_id']}")
+            print(f"Reward pending; log: {transition_path}")
         if not post_refresh_ok:
             return 4
     return 0

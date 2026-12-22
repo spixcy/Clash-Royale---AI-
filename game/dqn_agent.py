@@ -15,7 +15,7 @@ import numpy as np
 import torch
 from torch import nn
 
-STATE_ENCODER_VERSION = 1
+STATE_ENCODER_VERSION = 2
 CARD_VOCAB = (
     "knight", "archers", "minions", "spear_goblins",
     "fireball", "giant", "mini_pekka", "musketeer",
@@ -23,7 +23,7 @@ CARD_VOCAB = (
 SLOTS = 4
 LANES = ("left", "center", "right")
 SIDES = ("friendly", "enemy", "river", "outside_arena")
-STATE_DIM = 1 + SLOTS * (len(CARD_VOCAB) + 1) + 1 + 1 + 1 + len(SIDES) * len(LANES) + 4
+STATE_DIM = 1 + SLOTS * (len(CARD_VOCAB) + 1) + 1 + 1 + 1 + 2 + len(SIDES) * len(LANES) + 4
 ACTION_DIM = 61
 
 
@@ -55,6 +55,14 @@ def encode_observation(observation: dict[str, Any]) -> np.ndarray:
         features.append(float(np.clip(float(river), 0.0, 1.0)))
     except (TypeError, ValueError):
         features.append(0.5)
+    readings = (observation.get("tower_health") or {}).get("towers") or {}
+    for side in ("friendly", "enemy"):
+        hp_values = [r.get("hp") for k, r in readings.items()
+                     if k.startswith(side + "_") and isinstance(r, dict)
+                     and isinstance(r.get("hp"), (int, float))]
+        # HP maximum varies by tower level; this bounded absolute signal is
+        # paired with reward deltas, which do not need a guessed max HP.
+        features.append(float(np.clip(min(hp_values) / 10_000.0, 0.0, 1.0)) if hp_values else 1.0)
 
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {
         (side, lane): [] for side in SIDES for lane in LANES
@@ -203,13 +211,14 @@ class DQNAgent:
             self.target.load_state_dict(self.online.state_dict())
         return float(loss.item())
 
-    def save(self, path: Path, include_replay: bool = True) -> None:
+    def save(self, path: Path, include_replay: bool = True, training_source: str | None = None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "format_version": 1,
             "state_encoder_version": STATE_ENCODER_VERSION,
             "state_dim": STATE_DIM,
             "action_dim": ACTION_DIM,
+            "training_source": training_source or "unspecified",
             "online": self.online.state_dict(),
             "target": self.target.state_dict(),
             "optimizer": self.optimizer.state_dict(),
