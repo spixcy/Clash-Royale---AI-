@@ -94,11 +94,13 @@ def main() -> int:
                     terminal_reward = calculate_reward(last_action_context["observation_after"], before)
                     if not terminal_reward["done"]:
                         raise RuntimeError("Result screen was detected without a readable win/loss/draw; terminal reward was not guessed.")
-                    final_state = encode_observation(last_action_context["observation_after"])
                     result_state = encode_observation(before)
                     result_mask = data["action_space"]["action_mask"]
-                    agent.remember(final_state, last_action_context["action_index"], terminal_reward["reward"],
-                                   result_state, True, result_mask)
+                    agent.apply_terminal_reward_to_last(
+                        terminal_reward["reward"],
+                        result_state,
+                        result_mask
+                    )
                     loss = agent.train_step()
                     row = {"episode_id": episode, "recorded_at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
                            "source": "real_game_dqn", "transition_type": "terminal_outcome_credit",
@@ -120,12 +122,70 @@ def main() -> int:
             state = encode_observation(before)
             action = agent.select_action(state, mask, explore=True)
             if action == ACTION_DIM - 1:
-                print("  waiting: no legal placement right now", flush=True)
+                print("  waiting: no card deployed; observing after 1 second", flush=True)
                 time.sleep(1)
+
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                after, next_data = refresh(stamp)
+
+                result = calculate_reward(before, after)
+                next_state = encode_observation(after)
+                next_mask = next_data["action_space"]["action_mask"]
+
+                agent.remember(
+                    state,
+                    action,
+                    result["reward"],
+                    next_state,
+                    result["done"],
+                    next_mask
+                )
+
+                loss = agent.train_step()
+
+                row = {
+                    "episode_id": episode,
+                    "recorded_at": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                    "source": "real_game_dqn",
+                    "action_index": action,
+                    "observation": before,
+                    "action_space": data,
+                    "next_observation": after,
+                    "next_action_space": next_data,
+                    **result,
+                    "done": result["done"],
+                    "training_loss": loss
+                }
+
+                args.transitions.parent.mkdir(parents=True, exist_ok=True)
+                with args.transitions.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+                agent.save(args.checkpoint, training_source="real_game")
+
+                last_action_context = {
+                    "action_index": action,
+                    "observation_after": after,
+                    "action_space": data
+                }
+
+                steps += 1
+
+                print(
+                    f"  wait | reward {result['reward']:+.3f} | "
+                    f"{result['reward_status']} | "
+                    f"loss {loss if loss is not None else 'warming up'}",
+                    flush=True
+                )
+
+                if result["done"]:
+                    print(f"Match ended: {result['outcome']}; stopping safely.")
+                    break
+
                 continue
-            run("controller/run_one_action.py", "--action-index", str(action), "--execute", "--reuse-current", "--no-transition-log")
-            after = json.loads((ROOT / "output/unified_observation.json").read_text(encoding="utf-8"))
-            next_data = json.loads((ROOT / "output/action_space.json").read_text(encoding="utf-8"))
+            run("controller/live_action_executor.py", "--action-index", str(action), "--execute")
+            post_stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            after, next_data = refresh(post_stamp)
             result = calculate_reward(before, after)
             next_state = encode_observation(after)
             next_mask = next_data["action_space"]["action_mask"]
