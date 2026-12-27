@@ -185,6 +185,29 @@ class DQNAgent:
     def remember(self, state, action, reward, next_state, done, next_mask) -> None:
         self.replay.add(state, action, reward, next_state, done, next_mask)
 
+    def apply_terminal_reward_to_last(self, extra_reward, final_state, final_mask) -> None:
+        if not self.replay.data:
+            raise RuntimeError("Replay buffer is empty.")
+
+        transition = self.replay.data[-1]
+
+        if transition.done:
+            raise RuntimeError("Last transition is already terminal.")
+
+        final_state = np.asarray(final_state, dtype=np.float32)
+        final_mask = np.asarray(final_mask, dtype=np.bool_)
+
+        if final_state.shape != (STATE_DIM,) or final_mask.shape != (ACTION_DIM,):
+            raise ValueError("Invalid terminal state or action mask.")
+
+        # Add the match result reward to the previous action's reward.
+        transition.reward += float(extra_reward)
+
+        # Update the same transition instead of creating a duplicate.
+        transition.next_state = final_state
+        transition.done = True
+        transition.next_mask = final_mask
+
     def train_step(self) -> float | None:
         if len(self.replay) < self.batch_size:
             return None

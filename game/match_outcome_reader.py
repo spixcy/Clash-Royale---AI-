@@ -15,7 +15,10 @@ from typing import Any
 
 import cv2
 import numpy as np
-from rapidocr import RapidOCR
+try:
+    from ocr_runtime import get_ocr_engine
+except ImportError:
+    from game.ocr_runtime import get_ocr_engine
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUT = ROOT / "output" / "match_result.png"
@@ -83,7 +86,7 @@ def _crown_row_counts(image: Any) -> tuple[list[int], list[dict[str, Any]]]:
 def read_match_signals(image: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if image is None:
         raise ValueError("Could not decode the result screenshot.")
-    engine = RapidOCR()
+    engine = get_ocr_engine()
     top_outcome, confidence = _winner_text(engine, image)
     h, w = image.shape[:2]
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)

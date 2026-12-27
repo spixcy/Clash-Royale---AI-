@@ -22,12 +22,9 @@ from typing import Any
 import cv2
 
 try:
-    from rapidocr import RapidOCR
-except ImportError as exc:
-    raise SystemExit(
-        "Tower HP reading needs RapidOCR. Install it with: "
-        "python -m pip install -r requirements-tower-ocr.txt"
-    ) from exc
+    from ocr_runtime import get_ocr_engine
+except ImportError:
+    from game.ocr_runtime import get_ocr_engine
 
 try:
     from card_reader import capture_screen
@@ -137,7 +134,7 @@ def read_tower_health(
             "BlueStacks side toolbar before reading tower labels."
         )
 
-    engine = RapidOCR()
+    engine = get_ocr_engine()
     towers: dict[str, Any] = {}
     overlay_regions: list[dict[str, Any]] = []
 
